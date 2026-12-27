@@ -7,14 +7,19 @@
 <meta name="theme-color" content="#0b0b0f">
 <meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)">
 <meta name="color-scheme" content="light dark">
-<link rel="manifest" href="manifest.json">
+<!-- [优化] 原 <link rel="manifest" href="manifest.json"> 指向本仓库并不存在的文件，每次加载都产生一条 404。
+     改为内联 data URI manifest：PWA 安装能力保留，零额外请求。 -->
+<link rel="manifest" href='data:application/manifest+json,%7B%22name%22%3A%22O.M.N.I%22%2C%22short_name%22%3A%22O.M.N.I%22%2C%22start_url%22%3A%22.%22%2C%22display%22%3A%22standalone%22%2C%22orientation%22%3A%22any%22%2C%22background_color%22%3A%22%230b0b0f%22%2C%22theme_color%22%3A%22%230b0b0f%22%7D'>
+<!-- [优化] 内联 SVG 图标：省掉浏览器自动请求 /favicon.ico 的 404 -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23161b26'/%3E%3Ccircle cx='32' cy='32' r='15' fill='none' stroke='%234f6df5' stroke-width='6'/%3E%3C/svg%3E">
+<meta name="description" content="O.M.N.I — Omni-Model Neural Interface：多模型 AI 对话、Agent 工作台、智能修图与模型评估场">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="O.M.N.I">
 <meta name="apple-touch-fullscreen" content="yes">
 <meta name="format-detection" content="telephone=no">
-<title>O.M.N.I v13.7.1</title>
+<title>O.M.N.I v13.7.3</title>
 <style id="omni-styles">
 
 /* ==========================================================================
@@ -2365,7 +2370,17 @@ body.dark .omni-skeleton {
         <section class="card set-card" style="background:var(--bg-color);">
           <h3 style="color:var(--accent);">📜 版本更新日志</h3>
           <div style="font-size:12px; line-height:1.8; color:var(--text-muted); margin-top:10px;">
-            <b>v13.7.2 (当前版本)</b><br>
+            <b>v13.7.3 (当前版本)</b><br>
+            · 性能：ECharts / pdf.js 由首屏无条件预加载改为完全按需加载，首屏少下载约 1.3 MB<br>
+            · 性能：粒子画布 resize 走 rAF 合并，不再每个 resize 事件重分配后备缓冲<br>
+            · 性能：60 秒定时任务轮询在页面隐藏时暂停，回前台补跑一次<br>
+            · 安全：沙箱报错 postMessage 增加 contentWindow 归属校验，不再接受任意来源伪造报文<br>
+            · 安全：预览沙箱移除 allow-popups-to-escape-sandbox，弹窗不再逃逸沙箱<br>
+            · 安全：escapeHtml 补上单引号转义<br>
+            · 无障碍：粒子动画遵循系统「减少动态效果」；画布按 DPR 适配，高分屏不再发虚<br>
+            · 无障碍：扩展工具台对话框补上初始焦点、Tab 焦点环与关闭后焦点还原<br>
+            · 修复：manifest.json / favicon.ico 两条 404 改为内联；版本号在标题、文案、备份、Omni.version 四处统一<br>
+            <b>v13.7.2</b><br>
             · 新增「聊天背景」：上传图片自动压缩（最长边 1920 / JPEG 0.8）、透明度 + 模糊度实时预览、深浅色自适应遮罩防瞎眼、localStorage 持久化与配额保护<br>
             <b>v13.7.1</b><br>
             • 修复：智能修图美颜滑杆崩溃（dataURLa → data）<br>
@@ -2634,8 +2649,33 @@ let width, height, particles = [];
 let particleColor = '#10b981';
 let particleSpeed = 3;
 
-function resizeCanvas() { width = canvas.width = window.innerWidth; height = canvas.height = window.innerHeight; }
-window.addEventListener('resize', resizeCanvas);
+/* [优化] 系统「减少动态效果」开启时完全不启动粒子循环。
+   原实现只在 CSS 层做了 @media (prefers-reduced-motion) 兜底，JS 的 rAF 循环照跑不误，
+   对前庭敏感用户等于没做无障碍。 */
+const particleReduceMq = window.matchMedia
+  ? window.matchMedia('(prefers-reduced-motion: reduce)')
+  : null;
+let particleDisabled = !!(particleReduceMq && particleReduceMq.matches);
+
+/* [优化] DPR 适配：原来 canvas 尺寸恒等于 CSS 像素，高分屏上粒子发虚；
+   现按 devicePixelRatio 放大后备缓冲（上限 2，避免 3x 屏上填充率过高），再 scale 回 CSS 坐标。 */
+const PARTICLE_DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+function resizeCanvas() {
+  width = window.innerWidth;
+  height = window.innerHeight;
+  canvas.width = Math.round(width * PARTICLE_DPR);
+  canvas.height = Math.round(height * PARTICLE_DPR);
+  if (ctx.setTransform) ctx.setTransform(PARTICLE_DPR, 0, 0, PARTICLE_DPR, 0, 0);
+}
+/* [优化] resize 走 rAF 合并：原来每个 resize 事件都同步重设 canvas 宽高（=整块后备缓冲重分配），
+   拖窗口 / 转屏 / 键盘弹出时会连续触发几十次。 */
+let resizeRaf = 0;
+function scheduleResizeCanvas() {
+  if (resizeRaf) return;
+  resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; resizeCanvas(); });
+}
+window.addEventListener('resize', scheduleResizeCanvas, { passive: true });
 resizeCanvas();
 
 class Particle {
@@ -2670,7 +2710,7 @@ let particleRaf = 0;
 function animateParticles() {
   if (particleRaf) cancelAnimationFrame(particleRaf);
     /* [#17] 粒子数为 0 时不启动 rAF（空数组早退，避免空转） */
-    if (!particles.length) { particleRaf = 0; return; }
+    if (!particles.length || particleDisabled) { particleRaf = 0; return; }
   particleRaf = requestAnimationFrame(function tick() {
     ctx.clearRect(0, 0, width, height);
     particles.forEach(p => { p.update(); p.draw(); });
@@ -2684,6 +2724,20 @@ document.addEventListener('visibilitychange', function () {
     if (!particleRaf) animateParticles();
   }
 });
+/* [优化] 系统「减少动态效果」开关在运行中被切换时，同步停 / 启循环并清空残留画面 */
+if (particleReduceMq) {
+  const onReduceChange = function (e) {
+    particleDisabled = !!e.matches;
+    if (particleDisabled) {
+      if (particleRaf) { cancelAnimationFrame(particleRaf); particleRaf = 0; }
+      ctx.clearRect(0, 0, width, height);
+    } else if (!document.hidden) {
+      animateParticles();
+    }
+  };
+  if (particleReduceMq.addEventListener) particleReduceMq.addEventListener('change', onReduceChange);
+  else if (particleReduceMq.addListener) particleReduceMq.addListener(onReduceChange);
+}
 animateParticles();
 
 /* =====================================================
@@ -3027,7 +3081,10 @@ const getKey = p => {
   if (!v && c.allowEmptyKey) return 'local';
   return v;
 };
-const escapeHtml = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+/* [优化] 补上单引号转义：原实现只处理 & < > "，而本文件有大量 innerHTML 拼接，
+   一旦某处属性改用单引号包裹（或数据里带 on*='...' 片段），未转义的 ' 就会成为注入面。
+   转义顺序保持 & 在最前，避免二次转义。 */
+const escapeHtml = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const modelById = id => MODELS.find(m => m.id === id) || MODELS[0];
 const timeAgo = ts => { let d = new Date(ts), now = new Date(); if(d.toDateString()===now.toDateString()) return d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'); return (d.getMonth()+1)+'/'+d.getDate(); };
 
@@ -3053,7 +3110,7 @@ const I18N_DICT = {
     btn_new_chat: '＋ 新建对话',
     session_list_label: '对话记录',
     sessions_empty: '暂无对话',
-    empty_brand: 'v13.7.1 旗舰版 · 支持代理工作台与视觉代理',
+    empty_brand: 'v13.7.3 旗舰版 · 支持代理工作台与视觉代理',
     empty_hint: '输入框上方可开启「🤖 代理工作台」；左侧 📎 可上传图片',
     /* 输入区 */
     btn_send: '发送消息',
@@ -3119,7 +3176,7 @@ const I18N_DICT = {
     btn_new_chat: '+ New chat',
     session_list_label: 'History',
     sessions_empty: 'No chats',
-    empty_brand: 'v13.7.1 Flagship · Agent workbench & vision agent',
+    empty_brand: 'v13.7.3 Flagship · Agent workbench & vision agent',
     empty_hint: 'Enable “🤖 Agent” above the input · 📎 on the left uploads images',
     btn_send: 'Send message',
     btn_stop: 'Stop generating',
@@ -4109,19 +4166,48 @@ function initDynamicWidgets() {
 
     var items = initParseRadarCode(raw);
 
-    /* 渲染器未就绪（首屏恢复历史会话时 echarts / renderRadarChart 还没加载）：
-       只写提示、不打 inited 标记、不做解析失败判定，稍后重试 */
+    /* 渲染器未就绪（ECharts 改为按需加载后，这里就是唯一的加载入口）：
+       主动调 OmniLibs.ensure（多 CDN 依次回退 + 12s 超时），成功后重跑本函数；
+       加载失败给出可点击的「重试」，不再像原来那样 8 次 × 400ms 静默重试后永久停在「加载中」。 */
     if (typeof window.renderRadarChart !== 'function' || typeof window.echarts === 'undefined') {
       if (el.dataset.pending !== '1') {
         el.textContent = '图表渲染器加载中…';
         el.dataset.pending = '1';
       }
-      if (!dynWidgetRetryTimer && dynWidgetRetryTries < 8) {
-        dynWidgetRetryTries++;
-        dynWidgetRetryTimer = setTimeout(function () {
-          dynWidgetRetryTimer = 0;
-          initDynamicWidgets();
-        }, 400);
+      if (!dynWidgetRetryTimer) {
+        if (typeof window.echarts === 'undefined'
+            && window.OmniLibs && typeof window.OmniLibs.ensure === 'function') {
+          /* OmniLibs.ensure 内部按 name 去重（pending 缓存），这里只需一个「加载中」闸门。
+             注意只在 echarts 真缺失时才走 ensure：若 echarts 已就绪、只是 renderRadarChart
+             还没定义（脚本块执行顺序问题），再调 ensure 会立即 resolve，形成微任务死循环。 */
+          dynWidgetRetryTimer = -1;
+          window.OmniLibs.ensure('echarts').then(function () {
+            dynWidgetRetryTimer = 0;
+            initDynamicWidgets();
+          }).catch(function () {
+            dynWidgetRetryTimer = 0;
+            document.querySelectorAll('.dynamic-radar-container[data-pending="1"]').forEach(function (box) {
+              box.textContent = '';
+              box.appendChild(document.createTextNode('⚠️ 图表库加载失败，请检查网络后重试 '));
+              var retry = document.createElement('button');
+              retry.type = 'button';
+              retry.className = 'agent-btn';
+              retry.textContent = '重试';
+              retry.onclick = function () {
+                box.textContent = '图表渲染器加载中…';
+                try { initDynamicWidgets(); } catch (e) {}
+              };
+              box.appendChild(retry);
+            });
+          });
+        } else if (dynWidgetRetryTries < 8) {
+          /* echarts 已就绪但渲染器未挂载 / 没有 OmniLibs：退回有限次定时重试 */
+          dynWidgetRetryTries++;
+          dynWidgetRetryTimer = setTimeout(function () {
+            dynWidgetRetryTimer = 0;
+            initDynamicWidgets();
+          }, 400);
+        }
       }
       return;
     }
@@ -4189,7 +4275,8 @@ function renderChat() {
   const s = sessions.find(x => x.id === currentId);
   if (!s || !s.messages.length) {
     inner.dataset.sid = s ? s.id : '';
-    inner.innerHTML = '';
+    /* [优化] 原来连着写两次 innerHTML：先清空再整段覆盖，等于多触发一次解析与重排。
+       第二次赋值本身就是全量替换，直接一次写入即可。 */
     inner.innerHTML = `<div style="text-align:center;padding:40px 20px;color:var(--text-muted);"><h2 style="font-size: 36px; font-weight: 900; color: var(--text-color); margin-bottom: 6px; letter-spacing: 2px;">O.M.N.I</h2><p style="text-transform: uppercase; letter-spacing: 2px; font-size: 12px; font-weight: 700; color: var(--text-muted); margin-bottom: 16px;">Omni-Model Neural Interface</p><p style="font-size: 13px; color: var(--text-muted);">${t('empty_brand')}</p><p style="font-size:12px;margin-top:10px;">${t('empty_hint')}</p></div>`;
     $('topbarTitle').textContent = t('topbar_new_chat');
     if (agentMode) renderScriptPane();
@@ -11496,10 +11583,25 @@ document.addEventListener('click', function (e) {
   }
 }, true);
 
-/* 60 秒轮询（页面打开时生效；关闭页面后不保证执行，已在 UI 明示） */
-try {
-  if (!window.__omniSchedTimer) window.__omniSchedTimer = setInterval(schedTick, 60000);
-} catch (e) {}
+/* 60 秒轮询（页面打开时生效；关闭页面后不保证执行，已在 UI 明示）
+   [优化] 原来这个 setInterval 在页面切到后台 / 标签页隐藏时照样空转。
+   现在隐藏时暂停、回前台先补跑一次再恢复，既省电又不漏掉隐藏期间到点的任务。 */
+function schedStartTimer() {
+  try {
+    if (!window.__omniSchedTimer) window.__omniSchedTimer = setInterval(schedTick, 60000);
+  } catch (e) {}
+}
+function schedStopTimer() {
+  try {
+    if (window.__omniSchedTimer) { clearInterval(window.__omniSchedTimer); window.__omniSchedTimer = 0; }
+  } catch (e) {}
+}
+schedStartTimer();
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) { schedStopTimer(); return; }
+  try { schedTick(); } catch (e) {}   /* 补跑：隐藏期间到点的任务不会丢 */
+  schedStartTimer();
+});
 
 /* ---------- 10) P2-9 项目 / 话题维度组织 ---------- */
 var extPJ = { filter: '', collapsed: {} };
@@ -11837,7 +11939,8 @@ function extBackupExport() {
   var data = extBackupCollect();
   var keys = Object.keys(data);
   if (!keys.length) { showToast(t('bk_empty')); return; }
-  var payload = { app: 'O.M.N.I', version: '13.7.1', exportedAt: new Date().toISOString(), data: data };
+  /* [优化] 备份里的版本号与 UI / Omni.version 统一，避免导入时对不上号 */
+  var payload = { app: 'O.M.N.I', version: '13.7.3', exportedAt: new Date().toISOString(), data: data };
   try {
     downloadFile('omni-backup-' + extStamp() + '.json', JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
     showToast(extP('bk_done', { n: keys.length }));
@@ -12707,9 +12810,22 @@ window.OMNI_MAX3 = window.OMNI_MAX3 || { version: '3.0.0-x3d', modules: {} };
     try { return typeof streaming !== 'undefined' && !!streaming; } catch (e) { return false; }
   }
 
+  var ensureAsked = false;
+
   function decorate(el) {
     if (!el || el.dataset.m3Radar) return;
-    if (typeof window.echarts === 'undefined') return;
+    if (typeof window.echarts === 'undefined') {
+      /* [优化] ECharts 已改为按需加载：这里补一次主动 ensure，
+         否则引导层的 24 × 420ms 重试在弱网下会先耗尽预算、把图表永久标成 skip。 */
+      if (!ensureAsked && window.OmniLibs && typeof window.OmniLibs.ensure === 'function') {
+        ensureAsked = true;
+        window.OmniLibs.ensure('echarts').then(function () {
+          ensureAsked = false;
+          try { if (window.OMNI_MAX3 && window.OMNI_MAX3.scan) window.OMNI_MAX3.scan(); } catch (e) {}
+        }).catch(function () { ensureAsked = false; });
+      }
+      return;
+    }
     el.__m3try = (el.__m3try || 0) + 1;
     if (el.__m3try > 24) { el.dataset.m3Radar = 'skip'; return; }
     var chart = null;
@@ -14462,8 +14578,12 @@ initI18n();
      命名空间隔离：全部以 m3- / x3d- 前缀，不触碰既有类名
      注意：.toolbar-row 不加 overflow（避免裁掉 .cap-panel / .strength-expanded）
      ============================================================ -->
-<script defer src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js" onerror="window.__omniCdnFail=(window.__omniCdnFail||[]).concat('echarts')"></script>
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" onerror="window.__omniCdnFail=(window.__omniCdnFail||[]).concat('pdfjs')"></script>
+<!-- [优化] 原先这里用两个带 defer 的外链脚本标签无条件预加载 ECharts(~1 MB) 与 pdf.js(~350 KB)，
+     无论用不用得上都会下载 + 解析，移动端首屏明显变慢；而文件末尾的 OmniLibs.ensure
+     本来就实现了「多 CDN 依次回退 + 12s 超时」的按需加载器。
+     现改为完全按需：只有真的出现 radar 代码块 / 打开 PDF 提取时才注入，首屏省 ~1.3 MB。
+     各调用点已全部接上 ensure 兜底（renderRadarChart / extractPdfText 原本就有，
+     initDynamicWidgets 与 m3Radar.decorate 本次补上）。 -->
 
 
 <!-- ==========================================================================
@@ -14840,7 +14960,19 @@ document.getElementById('b').onclick = function () {
 
   window.addEventListener('message', function (e) {
     var d = e.data;
-    if (d && d.__xkSandbox === 1) { toast('预览报错：' + d.msg); }
+    if (!d || d.__xkSandbox !== 1) { return; }
+    /* [安全] 原实现只看 data 标记、不校验来源：任何页面（或被嵌入的第三方 iframe）
+       都能伪造 __xkSandbox 报文，在宿主弹出「预览报错：…」toast。
+       这里要求 e.source 必须正好是本页面某个沙箱 iframe 的 contentWindow。
+       沙箱 iframe 是不透明源（未开 allow-same-origin），origin 恒为 "null"，
+       无法用 origin 白名单判断，所以走 contentWindow 归属校验。 */
+    var frames = document.querySelectorAll('iframe.omni-xk-frame');
+    for (var i = 0; i < frames.length; i++) {
+      if (frames[i].contentWindow === e.source) {
+        toast('预览报错：' + d.msg);
+        return;
+      }
+    }
   });
 
   /* 把 HTML / CSS / JS 三段拼成一份完整文档 */
@@ -14871,7 +15003,10 @@ document.getElementById('b').onclick = function () {
 
     var frame = document.createElement('iframe');
     // 只给 allow-scripts：绝不加 allow-same-origin，否则沙盒可与宿主同源、逃逸限制
-    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox');
+    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups');
+    /* [安全] 去掉 allow-popups-to-escape-sandbox：原先沙箱里的代码可以用 window.open
+       开出一个完全不受沙箱约束的新窗口，等于给预览内容开了一条逃逸通道。
+       现在弹出的窗口仍继承沙箱限制，与聊天气泡内的 CP 预览卡片保持一致。 */
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.setAttribute('title', '代码预览沙盒');
     frame.className = 'omni-xk-frame';
@@ -14938,15 +15073,28 @@ document.getElementById('b').onclick = function () {
      ================================================================== */
   var panel = $('omniXkPanel');
   var launcher = $('omniXkLauncher');
+  var lastFocus = null;   /* [a11y] 记录打开前的焦点，关闭后还回去 */
 
   function openPanel() {
     if (!panel) { return; }
+    lastFocus = document.activeElement;
     panel.classList.add('is-open');
     var active = panel.querySelector('.omni-xk-tab.is-active');
     activateTab(active ? active.dataset.xkTab : 'radar');
+    /* [a11y] 面板标了 role=dialog + aria-modal，但原来打开后焦点仍留在页面别处，
+       键盘 / 读屏用户会「进不去」这个对话框。这里把焦点移进面板的当前页签。 */
+    var focusTarget = panel.querySelector('.omni-xk-tab.is-active') || panel.querySelector('.omni-xk-icon-btn');
+    if (focusTarget && focusTarget.focus) {
+      try { focusTarget.focus({ preventScroll: true }); } catch (e) { focusTarget.focus(); }
+    }
   }
   function closePanel() {
     if (panel) { panel.classList.remove('is-open'); }
+    /* [a11y] 关闭后把焦点还给触发按钮，避免焦点掉回 <body> */
+    if (lastFocus && lastFocus.focus && document.contains(lastFocus)) {
+      try { lastFocus.focus({ preventScroll: true }); } catch (e) {}
+    }
+    lastFocus = null;
   }
 
   /* 页签切换：切到雷达图时确保实例已在可见状态下渲染/重排 */
@@ -14976,8 +15124,20 @@ document.getElementById('b').onclick = function () {
     panel.addEventListener('click', function (e) { if (e.target === panel) { closePanel(); } });
   }
   // Esc 关闭（顺手补上原项目 TODO 里缺的 Esc 体验，仅作用于本面板）
+  // [a11y] 同时补上 Tab 焦点环：aria-modal="true" 的对话框必须把焦点关在面板内，
+  // 否则键盘用户会 Tab 到面板背后的页面元素上。
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && panel && panel.classList.contains('is-open')) { closePanel(); }
+    if (!panel || !panel.classList.contains('is-open')) { return; }
+    if (e.key === 'Escape') { closePanel(); return; }
+    if (e.key !== 'Tab') { return; }
+    var focusables = panel.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    var list = Array.prototype.filter.call(focusables, function (el) { return el.offsetParent !== null; });
+    if (!list.length) { return; }
+    var first = list[0], last = list[list.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   });
 
   if (panel) {
@@ -15381,7 +15541,7 @@ document.getElementById('b').onclick = function () {
   });
   Omni.ui = window.OmniUI;
   Omni.libs = window.OmniLibs;
-  Omni.version = '13.7.2';
+  Omni.version = '13.7.3';
   window.Omni = Omni;
 })();
 </script>
